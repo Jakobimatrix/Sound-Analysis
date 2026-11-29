@@ -2,19 +2,23 @@ import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from math import gcd
 
 import numpy as np
 from matplotlib import colormaps
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from scipy.io import wavfile
-from scipy.signal import find_peaks, resample_poly, welch, spectrogram
+from scipy.signal import fftconvolve, find_peaks, resample_poly
+from scipy.signal import spectrogram, welch
 
 
 def load_wav(path):
     rate, data = wavfile.read(path)
 
-    if np.issubdtype(data.dtype, np.integer):
+    if data.dtype == np.uint8:
+        data = (data.astype(np.float64) - 128) / 128
+    elif np.issubdtype(data.dtype, np.integer):
         scale = max(
             abs(np.iinfo(data.dtype).min),
             np.iinfo(data.dtype).max,
@@ -33,11 +37,93 @@ def power_db(power):
     return 10 * np.log10(np.maximum(power, 1e-30))
 
 
+def average_cwt_psd_db(cwt_time, cwt_freq, cwt_power, rate, duration, omega):
+    average_power = np.full(len(cwt_freq), np.nan)
+    sample_indices = np.rint(cwt_time * rate).astype(np.int64)
+    sample_count = round(duration * rate)
+
+    for i, frequency in enumerate(cwt_freq):
+        sigma_samples = omega * rate / (2 * np.pi * frequency)
+        radius = max(1, int(np.ceil(4 * sigma_samples)))
+        valid = (
+            (sample_indices >= radius)
+            & (sample_indices + radius < sample_count)
+        )
+        if np.any(valid):
+            average_power[i] = np.mean(cwt_power[i, valid])
+
+    return power_db(2 * average_power / rate)
+
+
+def frequency_edges(frequencies):
+    """Return logarithmically spaced bin edges."""
+    if len(frequencies) == 1:
+        return np.array([
+            frequencies[0] / np.sqrt(2),
+            frequencies[0] * np.sqrt(2),
+        ])
+
+    middle = np.sqrt(frequencies[:-1] * frequencies[1:])
+
+    return np.concatenate((
+        [frequencies[0] ** 2 / middle[0]],
+        middle,
+        [frequencies[-1] ** 2 / middle[-1]],
+    ))
+
+
+def morlet_cwt(audio, rate, frequencies, omega0, max_columns=1500):
+    """
+    Calculate a complex Morlet CWT.
+
+    Each wavelet is normalized to unit discrete L2 energy.
+    The returned power is relative wavelet power, not PSD.
+
+    Time columns are reduced after convolution to limit plot size.
+    """
+    step = max(1, int(np.ceil(len(audio) / max_columns)))
+    sample_indices = np.arange(0, len(audio), step)
+    times = sample_indices / rate
+
+    power = np.empty(
+        (len(frequencies), len(sample_indices)),
+        dtype=np.float64,
+    )
+
+    for i, frequency in enumerate(frequencies):
+        # Gaussian standard deviation in samples.
+        sigma = omega0 * rate / (2 * np.pi * frequency)
+
+        # Truncate the Gaussian at four standard deviations.
+        radius = max(1, int(np.ceil(4 * sigma)))
+        t = np.arange(-radius, radius + 1, dtype=np.float64)
+
+        phase = 2 * np.pi * frequency * t / rate
+
+        # The correction makes the Morlet wavelet approximately
+        # zero-mean even for smaller omega0 values.
+        correction = np.exp(-0.5 * omega0 ** 2)
+
+        wavelet = (
+            np.exp(1j * phase) - correction
+        ) * np.exp(-0.5 * (t / sigma) ** 2)
+
+        wavelet /= np.sqrt(np.sum(np.abs(wavelet) ** 2))
+
+        # Correlation with the complex wavelet.
+        kernel = np.conj(wavelet[::-1])
+        coefficients = fftconvolve(audio, kernel, mode="same")
+
+        power[i] = np.abs(coefficients[sample_indices]) ** 2
+
+    return times, power
+
+
 class Analyzer:
     def __init__(self, root):
         self.root = root
         self.root.title("Low-frequency spectrum analyzer")
-        self.root.geometry("1100x850")
+        self.root.geometry("1200x1000")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.rate = None
@@ -45,310 +131,367 @@ class Analyzer:
         self.filtered = None
         self.filtered_rate = None
         self.pending = None
+        self.cwt_cache = None
 
         config_root = Path(
             os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
         )
         self.last_directory_file = config_root / "sound-analysis" / "last_directory"
         self.last_directory = Path.home()
+
         try:
-            saved_directory = self.last_directory_file.read_text(
+            saved = self.last_directory_file.read_text(
                 encoding="utf-8"
             ).strip()
+            if saved and Path(saved).is_dir():
+                self.last_directory = Path(saved)
         except FileNotFoundError:
-            saved_directory = ""
+            pass
         except OSError as error:
             messagebox.showwarning(
-                "Settings unavailable",
-                f"Could not read the saved file location:\n{error}",
-                parent=self.root,
+                "Settings unavailable", str(error), parent=root
             )
-            saved_directory = ""
-        if saved_directory and Path(saved_directory).is_dir():
-            self.last_directory = Path(saved_directory)
 
         self.max_freq = tk.DoubleVar(value=400)
         self.max_freq_slider = tk.DoubleVar(value=np.log10(400))
         self.max_freq_limit = 2000
-        self.window_ms_limit = 60000
-        self.window_ms_min = 250
+
         self.window_ms = tk.DoubleVar(value=6000)
-        self.window_readout = tk.StringVar(value="6000 / 60000 ms")
-        self.spectrogram_overlap_percent = tk.IntVar(value=50)
+        self.window_limit = 60000
+        self.window_min = 250
+        self.window_readout = tk.StringVar(value="6000 ms")
+
+        self.overlap = tk.IntVar(value=50)
         self.prominence = tk.DoubleVar(value=6)
         self.peak_count = tk.IntVar(value=5)
         self.log_frequency = tk.BooleanVar(value=False)
-        self.status = tk.StringVar(value="Open a WAV file to begin.")
-        self.cursor_position = tk.StringVar(
-            value="Hover over a graph to see coordinates."
-        )
 
-        controls = ttk.Frame(root, padding=8)
+        self.cwt_omega = tk.DoubleVar(value=6)
+        self.cwt_voices = tk.IntVar(value=12)
+        self.cwt_min_freq = tk.DoubleVar(value=2)
+
+        self.status = tk.StringVar(value="Open a WAV file to begin.")
+        self.cursor = tk.StringVar(value="Hover over a graph for coordinates.")
+
+        controls = ttk.Frame(root, padding=6)
         controls.pack(fill="x")
 
         ttk.Button(
             controls, text="Open WAV", command=self.open_file
-        ).pack(side="left", padx=8)
+        ).pack(side="left", padx=6)
 
-        frequency_frame = ttk.Frame(controls)
-        frequency_frame.pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Label(frequency_frame, text="Max frequency (Hz)").pack()
-        self.max_freq_scale = ttk.Scale(
-            frequency_frame,
-            from_=np.log10(50),
-            to=np.log10(self.max_freq_limit),
-            variable=self.max_freq_slider,
-            command=self.schedule_max_freq_update,
+        self.max_scale = self.add_slider(
+            controls, "Max frequency (Hz)", self.max_freq_slider,
+            np.log10(50), np.log10(self.max_freq_limit),
+            self.change_max_frequency,
+            readout=self.max_freq,
         )
-        self.max_freq_scale.pack(fill="x")
-        ttk.Label(frequency_frame, textvariable=self.max_freq).pack()
 
-        window_frame = ttk.Frame(controls)
-        window_frame.pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Label(window_frame, text="Window (ms)").pack()
-        self.window_ms_scale = ttk.Scale(
-            window_frame,
-            from_=250,
-            to=self.window_ms_limit,
-            variable=self.window_ms,
-            command=self.schedule_window_update,
+        self.window_scale = self.add_slider(
+            controls, "Window (ms)", self.window_ms,
+            250, self.window_limit,
+            self.change_window,
+            readout=self.window_readout,
         )
-        self.window_ms_scale.pack(fill="x")
-        ttk.Label(window_frame, textvariable=self.window_readout).pack()
 
-        for label, variable, low, high, step in [
-            (
-                "Spectrogram overlap (%)",
-                self.spectrogram_overlap_percent,
-                0,
-                75,
-                1,
-            ),
-            ("Prominence (dB)", self.prominence, 1, 30, None),
-            ("Top peaks in legend", self.peak_count, 1, 25, 1),
-        ]:
-            frame = ttk.Frame(controls)
-            frame.pack(side="left", fill="x", expand=True, padx=8)
-
-            ttk.Label(frame, text=label).pack()
-            ttk.Scale(
-                frame,
-                from_=low,
-                to=high,
-                variable=variable,
-                command=lambda value, variable=variable, step=step: (
-                    self.schedule_update(value, variable, step)
-                ),
-            ).pack(fill="x")
-
-            ttk.Label(frame, textvariable=variable).pack()
+        self.add_slider(
+            controls, "Overlap (%)", self.overlap, 0, 75
+        )
+        self.add_slider(
+            controls, "Prominence (dB)", self.prominence, 1, 30
+        )
+        self.add_slider(
+            controls, "Top peaks", self.peak_count, 1, 25
+        )
 
         ttk.Checkbutton(
             controls,
             text="Log frequency",
             variable=self.log_frequency,
-            command=self.set_frequency_scale,
-        ).pack(side="left", padx=8)
+            command=self.schedule_update,
+        ).pack(side="left", padx=6)
 
         ttk.Label(root, textvariable=self.status).pack(fill="x")
-        ttk.Label(root, textvariable=self.cursor_position).pack(fill="x")
+        ttk.Label(root, textvariable=self.cursor).pack(fill="x")
 
-        self.figure = Figure(figsize=(10, 7), constrained_layout=True)
-        self.axes = self.figure.subplots(2, 1)
+        # First two graphs.
+        self.figure = Figure(figsize=(10, 5), constrained_layout=True)
+        self.axes = list(self.figure.subplots(2, 1))
         self.canvas = FigureCanvasTkAgg(self.figure, master=root)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        # Controls between the spectrogram and CWT.
+        cwt_controls = ttk.LabelFrame(
+            root, text="Morlet CWT parameters", padding=6
+        )
+        cwt_controls.pack(fill="x", padx=6, pady=4)
+
+        self.add_slider(
+            cwt_controls, "Wavelet width (omega)", self.cwt_omega,
+            4, 16,
+        )
+        self.add_slider(
+            cwt_controls, "Voices per octave", self.cwt_voices,
+            4, 24,
+        )
+        self.add_slider(
+            cwt_controls, "Minimum frequency (Hz)", self.cwt_min_freq,
+            1, 100,
+        )
+
+        # Third graph.
+        self.cwt_figure = Figure(figsize=(10, 3), constrained_layout=True)
+        self.cwt_axis = self.cwt_figure.subplots()
+        self.cwt_canvas = FigureCanvasTkAgg(self.cwt_figure, master=root)
+        self.cwt_canvas.get_tk_widget().pack(fill="both", expand=True)
+
         self.crosshairs = {}
         self.crosshair_backgrounds = {}
-        self.active_crosshair_axis = None
+        self.active_axis = None
+        self.axis_canvases = {
+            axis: self.canvas for axis in self.axes
+        }
+        self.axis_canvases[self.cwt_axis] = self.cwt_canvas
+
         self.canvas.mpl_connect("motion_notify_event", self.on_mouse_move)
         self.canvas.mpl_connect(
             "draw_event", self.cache_crosshair_backgrounds
         )
+        self.cwt_canvas.mpl_connect(
+            "motion_notify_event", self.on_mouse_move
+        )
+        self.cwt_canvas.mpl_connect(
+            "draw_event", self.cache_crosshair_backgrounds
+        )
+
+    def add_slider(
+        self, parent, label, variable, low, high,
+        command=None, readout=None,
+    ):
+        frame = ttk.Frame(parent)
+        frame.pack(side="left", fill="x", expand=True, padx=5)
+
+        ttk.Label(frame, text=label).pack()
+
+        def changed(value):
+            if command is not None:
+                command(value)
+            else:
+                self.schedule_update()
+
+        scale = ttk.Scale(
+            frame,
+            from_=low,
+            to=high,
+            variable=variable,
+            command=changed,
+        )
+        scale.pack(fill="x")
+
+        ttk.Label(
+            frame, textvariable=readout or variable
+        ).pack()
+
+        return scale
 
     def open_file(self):
         path = filedialog.askopenfilename(
-            initialdir=str(
-                self.last_directory
-                if self.last_directory.is_dir()
-                else Path.home()
-            ),
-            filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")]
+            initialdir=str(self.last_directory),
+            filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")],
         )
         if not path:
             return
 
-        self.last_directory = Path(path).parent
         try:
-            self.last_directory_file.parent.mkdir(parents=True, exist_ok=True)
+            rate, audio = load_wav(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Could not open WAV", str(error))
+            return
+
+        if len(audio) == 0:
+            messagebox.showerror("Invalid WAV", "The file is empty.")
+            return
+
+        self.rate = rate
+        self.audio = audio
+        self.filtered = None
+        self.filtered_rate = None
+        self.cwt_cache = None
+
+        self.last_directory = Path(path).parent
+
+        try:
+            self.last_directory_file.parent.mkdir(
+                parents=True, exist_ok=True
+            )
             self.last_directory_file.write_text(
                 str(self.last_directory), encoding="utf-8"
             )
         except OSError as error:
-            messagebox.showwarning(
-                "Could not save file location",
-                f"The file will open, but its folder could not be saved:\n{error}",
-                parent=self.root,
-            )
+            messagebox.showwarning("Settings unavailable", str(error))
 
-        self.rate, self.audio = load_wav(path)
-        self.set_frequency_limit(self.rate / 2)
-        # max window size is 50% of duration.
-        duration_ms = len(self.audio) / self.rate * 1000
-        self.set_window_limit(duration_ms / 2, duration_ms * 0.05)
-        self.filtered = None
-        self.filtered_rate = None
-        self.update_graphs()
-
-    def set_frequency_limit(self, upper):
-        lower = min(upper, 2 if upper < 50 else 50)
+        upper = self.rate / 2
+        lower = min(50, upper)
         self.max_freq_limit = upper
-        current = min(max(self.max_freq.get(), lower), upper)
-        self.max_freq_scale.configure(
+        self.max_freq.set(min(max(self.max_freq.get(), lower), upper))
+        self.max_freq_slider.set(np.log10(self.max_freq.get()))
+        self.max_scale.configure(
             from_=np.log10(lower),
             to=np.log10(upper),
         )
-        self.max_freq.set(current)
-        self.max_freq_slider.set(np.log10(current))
 
-    def set_window_limit(self, upper, default):
-        lower = min(250, upper, default)
-        self.window_ms_limit = upper
-        self.window_ms_min = lower
-        self.window_ms_scale.configure(from_=lower, to=upper)
-        self.window_ms.set(default)
+        duration_ms = len(audio) / rate * 1000
+        self.window_limit = max(1, duration_ms / 2)
+        self.window_min = min(250, self.window_limit)
+        self.window_scale.configure(
+            from_=self.window_min,
+            to=self.window_limit,
+        )
+        self.window_ms.set(
+            min(
+                max(duration_ms * 0.05, self.window_min),
+                self.window_limit,
+            )
+        )
         self.update_window_readout()
+        self.update_graphs()
+
+    def change_max_frequency(self, value):
+        self.max_freq.set(
+            min(10 ** float(value), self.max_freq_limit)
+        )
+        self.schedule_update()
+
+    def change_window(self, value):
+        value = round(float(value) / 250) * 250
+        self.window_ms.set(
+            min(max(value, self.window_min), self.window_limit)
+        )
+        self.update_window_readout()
+        self.schedule_update()
 
     def update_window_readout(self):
         self.window_readout.set(
-            f"{self.window_ms.get():.0f} / {self.window_ms_limit:.0f} ms"
+            f"{self.window_ms.get():.0f} / "
+            f"{self.window_limit:.0f} ms"
         )
 
-    def schedule_max_freq_update(self, slider_value):
-        self.max_freq.set(
-            min(round(10 ** float(slider_value)), self.max_freq_limit)
-        )
-        self.schedule_update()
-
-    def schedule_window_update(self, slider_value):
-        value = float(slider_value)
-        if value >= self.window_ms_limit - 125:
-            value = self.window_ms_limit
-        else:
-            value = round(value / 250) * 250
-        self.window_ms.set(
-            min(max(value, self.window_ms_min), self.window_ms_limit)
-        )
-        self.update_window_readout()
-        self.schedule_update()
-
-    def schedule_update(self, _value=None, variable=None, step=None):
-        if variable is not None and step is not None:
-            variable.set(round(float(_value) / step) * step)
-
+    def schedule_update(self):
         if self.pending is not None:
             self.root.after_cancel(self.pending)
 
-        self.pending = self.root.after(200, self.update_graphs)
-
-    def set_frequency_scale(self):
-        scale = "log" if self.log_frequency.get() else "linear"
-        min_frequency = 2 if scale == "log" else 0
-        self.axes[0].set_xscale(scale)
-        self.axes[1].set_yscale(scale)
-        self.axes[0].set_xlim(min_frequency, self.max_freq.get())
-        self.axes[1].set_ylim(min_frequency, self.max_freq.get())
-
-        if self.audio is not None:
-            if self.pending is not None:
-                self.root.after_cancel(self.pending)
-                self.pending = None
-            self.update_graphs()
-        else:
-            self.canvas.draw_idle()
-
-    def on_mouse_move(self, event):
-        if (
-            event.inaxes in self.crosshairs
-            and event.xdata is not None
-            and event.ydata is not None
-        ):
-            active_axis = event.inaxes
-            position = (
-                f"Spectrum: {event.xdata:.2f} Hz, "
-                f"{event.ydata:.2f} dB/Hz"
-                if active_axis is self.axes[0]
-                else f"Spectrogram: {event.xdata:.3f} s, "
-                f"{event.ydata:.2f} Hz"
-            )
-        else:
-            active_axis = None
-            position = "Hover over a graph to see coordinates."
-
-        previous_axis = self.active_crosshair_axis
-        for axis, (vertical, horizontal) in self.crosshairs.items():
-            visible = axis is active_axis
-            vertical.set_visible(visible)
-            horizontal.set_visible(visible)
-            if visible:
-                vertical.set_xdata([event.xdata, event.xdata])
-                horizontal.set_ydata([event.ydata, event.ydata])
-
-        if self.cursor_position.get() != position:
-            self.cursor_position.set(position)
-        self.active_crosshair_axis = active_axis
-
-        axes_to_redraw = {
-            axis for axis in (previous_axis, active_axis) if axis is not None
-        }
-        if not axes_to_redraw:
-            return
-        if not self.canvas.supports_blit:
-            self.canvas.draw_idle()
-            return
-
-        for axis in axes_to_redraw:
-            background = self.crosshair_backgrounds.get(axis)
-            if background is None:
-                self.canvas.draw_idle()
-                return
-
-            self.canvas.restore_region(background)
-            if axis is active_axis:
-                for artist in self.crosshairs[axis]:
-                    axis.draw_artist(artist)
-            self.canvas.blit(axis.bbox)
-
-    def cache_crosshair_backgrounds(self, _event):
-        if self.canvas.supports_blit:
-            self.crosshair_backgrounds = {
-                axis: self.canvas.copy_from_bbox(axis.bbox)
-                for axis in self.axes
-            }
+        self.pending = self.root.after(250, self.update_graphs)
 
     def close(self):
         if self.pending is not None:
             self.root.after_cancel(self.pending)
-            self.pending = None
-
         self.root.destroy()
+
+    def on_mouse_move(self, event):
+        axis = event.inaxes
+
+        if (
+            axis not in self.crosshairs
+            or event.xdata is None
+            or event.ydata is None
+        ):
+            axis = None
+
+        for current, (vertical, horizontal) in self.crosshairs.items():
+            visible = current is axis
+            vertical.set_visible(visible)
+            horizontal.set_visible(visible)
+
+            if visible:
+                vertical.set_xdata([event.xdata, event.xdata])
+                horizontal.set_ydata([event.ydata, event.ydata])
+
+        if axis is not None:
+            if axis is self.axes[0]:
+                position = (
+                    f"Spectrum: {event.xdata:.2f} Hz, "
+                    f"{event.ydata:.2f} dB/Hz"
+                )
+            else:
+                name = "CWT" if axis is self.cwt_axis else "Spectrogram"
+                position = (
+                    f"{name}: {event.xdata:.3f} s, "
+                    f"{event.ydata:.2f} Hz"
+                )
+        else:
+            position = "Hover over a graph for coordinates."
+
+        if self.cursor.get() != position:
+            self.cursor.set(position)
+
+        previous_axis = self.active_axis
+        self.active_axis = axis
+        axes_to_redraw = {
+            current
+            for current in (previous_axis, axis)
+            if current is not None
+        }
+
+        for current in axes_to_redraw:
+            canvas = self.axis_canvases[current]
+            if not canvas.supports_blit:
+                canvas.draw_idle()
+                continue
+
+            background = self.crosshair_backgrounds.get(current)
+            if background is None:
+                canvas.draw_idle()
+                continue
+
+            canvas.restore_region(background)
+            if current is axis:
+                for artist in self.crosshairs[current]:
+                    current.draw_artist(artist)
+            canvas.blit(current.bbox)
+
+    def cache_crosshair_backgrounds(self, event):
+        canvas = event.canvas
+        if not canvas.supports_blit:
+            return
+
+        for axis in canvas.figure.axes:
+            if axis in self.crosshairs:
+                self.crosshair_backgrounds[axis] = (
+                    canvas.copy_from_bbox(axis.bbox)
+                )
+
+    def add_crosshair(self, axis):
+        xmid = sum(axis.get_xlim()) / 2
+        ymid = sum(axis.get_ylim()) / 2
+        canvas = self.axis_canvases[axis]
+
+        vertical = axis.axvline(
+            xmid, color="magenta", linestyle="--",
+            linewidth=0.8, visible=False, zorder=10,
+            animated=canvas.supports_blit,
+        )
+        horizontal = axis.axhline(
+            ymid, color="magenta", linestyle="--",
+            linewidth=0.8, visible=False, zorder=10,
+            animated=canvas.supports_blit,
+        )
+        self.crosshairs[axis] = (vertical, horizontal)
 
     def update_graphs(self):
         self.pending = None
+
         if self.audio is None or len(self.audio) == 0:
             return
 
         max_freq = self.max_freq.get()
-        window_ms = self.window_ms.get()
-        overlap_percent = self.spectrogram_overlap_percent.get()
-        prominence = self.prominence.get()
-        peak_count = self.peak_count.get()
+        min_freq = min(2.0, max_freq / 2)
+        cwt_min = min(self.cwt_min_freq.get(), max_freq * 0.9)
+        omega = self.cwt_omega.get()
+        voices = max(1, self.cwt_voices.get())
 
-        # Keep a generous anti-aliasing transition band.
         target_rate = min(self.rate, int(np.ceil(4 * max_freq)))
 
         if self.filtered_rate != target_rate:
-            from math import gcd
-
             divisor = gcd(self.rate, target_rate)
             self.filtered = resample_poly(
                 self.audio,
@@ -356,34 +499,44 @@ class Analyzer:
                 self.rate // divisor,
             )
             self.filtered_rate = target_rate
+            self.cwt_cache = None
 
         audio = self.filtered
         rate = self.filtered_rate
-        nperseg = min(len(audio), max(8, round(window_ms * rate / 1000)))
+        duration = len(audio) / rate
+
+        nperseg = min(
+            len(audio),
+            max(8, round(self.window_ms.get() * rate / 1000)),
+        )
         overlap = nperseg // 2
 
         freq, power = welch(
-            audio,
-            fs=rate,
-            window="hann",
-            nperseg=nperseg,
-            noverlap=overlap,
+            audio, fs=rate, window="hann",
+            nperseg=nperseg, noverlap=overlap,
             detrend="constant",
         )
 
-        spectrogram_overlap = round(nperseg * overlap_percent / 100)
-        mask = (freq >= 2) & (freq <= max_freq)
+        mask = (freq >= min_freq) & (freq <= max_freq)
         f = freq[mask]
         levels = power_db(power[mask])
 
-        peaks, peak_properties = find_peaks(levels, prominence=prominence)
-        peak_freq = f[peaks]
-        peak_prominences = peak_properties["prominences"]
+        peaks, properties = find_peaks(
+            levels, prominence=self.prominence.get()
+        )
+        top_peaks = peaks[
+            np.argsort(properties["prominences"])[::-1][
+                :self.peak_count.get()
+            ]
+        ]
+
+        spectrogram_overlap = round(
+            nperseg * self.overlap.get() / 100
+        )
+        spectrogram_overlap = min(spectrogram_overlap, nperseg - 1)
 
         sf, st, sp = spectrogram(
-            audio,
-            fs=rate,
-            window="hann",
+            audio, fs=rate, window="hann",
             nperseg=nperseg,
             noverlap=spectrogram_overlap,
             detrend="constant",
@@ -391,110 +544,126 @@ class Analyzer:
             mode="psd",
         )
 
+        # Logarithmic frequency sampling for the CWT.
+        count = max(
+            2,
+            int(np.ceil(np.log2(max_freq / cwt_min) * voices)) + 1,
+        )
+        cwt_freq = np.geomspace(cwt_min, max_freq, count)
+
+        cache_key = (rate, cwt_min, max_freq, omega, voices)
+
+        if self.cwt_cache is None or self.cwt_cache[0] != cache_key:
+            self.status.set("Calculating Morlet CWT...")
+            self.root.update_idletasks()
+
+            cwt_time, cwt_power = morlet_cwt(
+                audio, rate, cwt_freq, omega
+            )
+            self.cwt_cache = (cache_key, cwt_time, cwt_power)
+        else:
+            _, cwt_time, cwt_power = self.cwt_cache
+
+        cwt_average_db = average_cwt_psd_db(
+            cwt_time,
+            cwt_freq,
+            cwt_power,
+            rate,
+            duration,
+            omega,
+        )
+
         ax, sx = self.axes
-        ax.clear()
-        sx.clear()
+        cx = self.cwt_axis
+
+        for axis in (ax, sx, cx):
+            axis.clear()
+
         self.crosshairs = {}
         self.crosshair_backgrounds = {}
-        self.active_crosshair_axis = None
-        frequency_scale = "log" if self.log_frequency.get() else "linear"
-        ax.set_xscale(frequency_scale)
-        sx.set_yscale(frequency_scale)
+        self.active_axis = None
+        scale = "log" if self.log_frequency.get() else "linear"
+        lower = min_freq if scale == "log" else 0
 
-        ax.plot(f, levels)
-        top_peaks = peaks[
-            np.argsort(peak_prominences)[::-1][:peak_count]
-        ]
+        ax.set_xscale(scale)
+        sx.set_yscale(scale)
+        cx.set_yscale(scale)
+
+        # Average spectrum.
+        ax.plot(f, levels, label="Welch PSD")
+        ax.plot(
+            cwt_freq,
+            cwt_average_db,
+            label="CWT average",
+            linestyle="--",
+        )
+
         for index, peak in enumerate(top_peaks):
-            frequency = f[peak]
-            level = levels[peak]
             color = colormaps["turbo"](
                 index / max(len(top_peaks) - 1, 1)
             )
             ax.scatter(
-                frequency,
-                level,
-                s=24,
-                color=color,
-                label=f"{frequency:.1f} Hz\n{level:.1f} dB",
-                zorder=3,
+                f[peak], levels[peak],
+                s=24, color=color, zorder=3,
+                label=f"{f[peak]:.1f} Hz, {levels[peak]:.1f} dB",
             )
+
         ax.set(
             title="Average spectrum",
             xlabel="Frequency (Hz)",
             ylabel="PSD (dB/Hz)",
-            xlim=(2 if frequency_scale == "log" else 0, max_freq),
+            xlim=(lower, max_freq),
         )
         ax.grid(alpha=0.3)
-        if top_peaks.size:
-            ax.legend(
-                fontsize=8,
-                loc="upper right",
-                ncol=min(3, top_peaks.size),
+
+        ax.legend(fontsize=8, loc="upper right")
+
+        # Spectrogram.
+        smask = (sf >= min_freq) & (sf <= max_freq)
+
+        if np.any(smask):
+            sx.pcolormesh(
+                st, sf[smask], power_db(sp[smask]),
+                shading="nearest",
             )
 
-        smask = (sf >= 2) & (sf <= max_freq)
-        frequency_indices = np.flatnonzero(smask)
-        frequency_spacing = sf[1] - sf[0]
-        frequency_edges = (
-            np.arange(frequency_indices[0], frequency_indices[-1] + 2) - 0.5
-        ) * frequency_spacing
-        time_step = (nperseg - spectrogram_overlap) / rate
-        time_edges = (
-            st[0]
-            - time_step / 2
-            + np.arange(len(st) + 1) * time_step
-        )
-        sx.pcolormesh(
-            time_edges,
-            frequency_edges,
-            power_db(sp[smask]),
-            shading="flat",
-        )
         sx.set(
             title="Spectrogram",
-            xlabel=f"Time (s; {overlap_percent}% window overlap)",
+            xlabel=f"Time (s; {self.overlap.get()}% overlap)",
             ylabel="Frequency (Hz)",
-            xlim=(0, len(audio) / rate),
-            ylim=(2 if frequency_scale == "log" else 0, max_freq),
+            xlim=(0, duration),
+            ylim=(lower, max_freq),
         )
 
-        for axis in self.axes:
-            x_midpoint = sum(axis.get_xlim()) / 2
-            y_midpoint = sum(axis.get_ylim()) / 2
-            vertical = axis.axvline(
-                x_midpoint,
-                color="magenta",
-                linestyle="--",
-                linewidth=0.8,
-                alpha=0.8,
-                visible=False,
-                zorder=10,
-                animated=self.canvas.supports_blit,
-            )
-            horizontal = axis.axhline(
-                y_midpoint,
-                color="magenta",
-                linestyle="--",
-                linewidth=0.8,
-                alpha=0.8,
-                visible=False,
-                zorder=10,
-                animated=self.canvas.supports_blit,
-            )
-            self.crosshairs[axis] = (vertical, horizontal)
+        # Morlet CWT.
+        cx.pcolormesh(
+            cwt_time,
+            cwt_freq,
+            power_db(cwt_power),
+            shading="nearest",
+        )
+        cx.set(
+            title="Morlet CWT",
+            xlabel="Time (s)",
+            ylabel="Frequency (Hz)",
+            xlim=(0, duration),
+            ylim=(lower, max_freq),
+        )
+
+        for axis in (ax, sx, cx):
+            self.add_crosshair(axis)
 
         self.status.set(
             f"Original: {self.rate} Hz | "
             f"Analysis: {rate} Hz | "
             f"Window: {nperseg / rate * 1000:.0f} ms | "
-            f"Spectrogram overlap: {overlap_percent}% | "
-            f"Spectrogram hop: {time_step * 1000:.0f} ms | "
             f"FFT bin spacing: {rate / nperseg:.3f} Hz | "
-            f"Peaks: {len(peaks)}"
+            f"CWT frequencies: {len(cwt_freq)} | "
+            f"CWT omega: {omega:.1f}"
         )
 
         self.canvas.draw_idle()
+        self.cwt_canvas.draw_idle()
 
 
 if __name__ == "__main__":
