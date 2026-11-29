@@ -6,6 +6,7 @@ from math import gcd
 
 import numpy as np
 from matplotlib import colormaps
+from matplotlib.backend_bases import cursors
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from scipy.io import wavfile
@@ -37,17 +38,26 @@ def power_db(power):
     return 10 * np.log10(np.maximum(power, 1e-30))
 
 
-def average_cwt_psd_db(cwt_time, cwt_freq, cwt_power, rate, duration, omega):
+def average_cwt_psd_db(
+    cwt_time,
+    cwt_freq,
+    cwt_power,
+    rate,
+    start_time,
+    end_time,
+    omega,
+):
     average_power = np.full(len(cwt_freq), np.nan)
     sample_indices = np.rint(cwt_time * rate).astype(np.int64)
-    sample_count = round(duration * rate)
+    start_sample = round(start_time * rate)
+    end_sample = round(end_time * rate)
 
     for i, frequency in enumerate(cwt_freq):
         sigma_samples = omega * rate / (2 * np.pi * frequency)
         radius = max(1, int(np.ceil(4 * sigma_samples)))
         valid = (
-            (sample_indices >= radius)
-            & (sample_indices + radius < sample_count)
+            (sample_indices >= start_sample + radius)
+            & (sample_indices + radius < end_sample)
         )
         if np.any(valid):
             average_power[i] = np.mean(cwt_power[i, valid])
@@ -201,12 +211,13 @@ class Analyzer:
             controls, "Prominence (dB)", self.prominence, 1, 30
         )
         self.add_slider(
-            controls, "Top peaks", self.peak_count, 1, 25
+            controls, "Top peaks", self.peak_count, 1, 25,
+            step=1,
         )
 
         ttk.Checkbutton(
             controls,
-            text="Log frequency",
+            text="Log",
             variable=self.log_frequency,
             command=self.schedule_update,
         ).pack(side="left", padx=6)
@@ -246,27 +257,39 @@ class Analyzer:
         self.cwt_canvas.get_tk_widget().pack(fill="both", expand=True)
 
         self.crosshairs = {}
+        self.region_lines = {}
         self.crosshair_backgrounds = {}
         self.active_axis = None
+        self.dragging_boundary = None
+        self.translating_region = False
+        self.translation_anchor_index = None
+        self.translation_region_indices = None
+        self.average_region = None
+        self.region_indices = (0, 0)
+        self.stft_times = np.empty(0)
+        self.minimum_region_gap = 1
         self.axis_canvases = {
             axis: self.canvas for axis in self.axes
         }
         self.axis_canvases[self.cwt_axis] = self.cwt_canvas
+        self.canvas_cursors = {
+            self.canvas: cursors.SELECT_REGION,
+            self.cwt_canvas: cursors.SELECT_REGION,
+        }
 
-        self.canvas.mpl_connect("motion_notify_event", self.on_mouse_move)
-        self.canvas.mpl_connect(
-            "draw_event", self.cache_crosshair_backgrounds
-        )
-        self.cwt_canvas.mpl_connect(
-            "motion_notify_event", self.on_mouse_move
-        )
-        self.cwt_canvas.mpl_connect(
-            "draw_event", self.cache_crosshair_backgrounds
-        )
+        for canvas in (self.canvas, self.cwt_canvas):
+            canvas.set_cursor(cursors.SELECT_REGION)
+            canvas.mpl_connect("motion_notify_event", self.on_mouse_move)
+            canvas.mpl_connect("button_press_event", self.on_mouse_press)
+            canvas.mpl_connect("button_release_event", self.on_mouse_release)
+            canvas.mpl_connect("figure_leave_event", self.on_figure_leave)
+            canvas.mpl_connect(
+                "draw_event", self.cache_crosshair_backgrounds
+            )
 
     def add_slider(
         self, parent, label, variable, low, high,
-        command=None, readout=None,
+        command=None, readout=None, step=None,
     ):
         frame = ttk.Frame(parent)
         frame.pack(side="left", fill="x", expand=True, padx=5)
@@ -274,6 +297,10 @@ class Analyzer:
         ttk.Label(frame, text=label).pack()
 
         def changed(value):
+            if step is not None:
+                value = round(float(value) / step) * step
+                variable.set(value)
+
             if command is not None:
                 command(value)
             else:
@@ -317,6 +344,7 @@ class Analyzer:
         self.filtered = None
         self.filtered_rate = None
         self.cwt_cache = None
+        self.average_region = None
 
         self.last_directory = Path(path).parent
 
@@ -387,15 +415,223 @@ class Analyzer:
             self.root.after_cancel(self.pending)
         self.root.destroy()
 
+    def nearest_stft_index(self, time_value):
+        index = int(np.searchsorted(self.stft_times, time_value))
+        if index <= 0:
+            return 0
+        if index >= len(self.stft_times):
+            return len(self.stft_times) - 1
+        if time_value - self.stft_times[index - 1] <= (
+            self.stft_times[index] - time_value
+        ):
+            return index - 1
+        return index
+
+    def configure_average_region(
+        self, stft_times, nperseg, hop_samples, duration
+    ):
+        self.stft_times = stft_times
+        last_index = len(stft_times) - 1
+        if last_index < 0:
+            self.average_region = None
+            return
+
+        if last_index == 0:
+            self.minimum_region_gap = 0
+            self.region_indices = (0, 0)
+            self.average_region = (0.0, float(duration))
+            return
+
+        self.minimum_region_gap = min(
+            max(1, (nperseg + hop_samples - 1) // hop_samples),
+            last_index,
+        )
+
+        if self.average_region is None:
+            start_index, end_index = 0, last_index
+        else:
+            start_index = self.nearest_stft_index(self.average_region[0])
+            end_index = self.nearest_stft_index(self.average_region[1])
+            if start_index > end_index:
+                start_index, end_index = end_index, start_index
+
+        if end_index - start_index < self.minimum_region_gap:
+            center = (start_index + end_index) / 2
+            start_index = int(
+                np.floor(center - self.minimum_region_gap / 2)
+            )
+            end_index = start_index + self.minimum_region_gap
+            if start_index < 0:
+                start_index = 0
+                end_index = self.minimum_region_gap
+            if end_index > last_index:
+                end_index = last_index
+                start_index = end_index - self.minimum_region_gap
+
+        self.region_indices = (start_index, end_index)
+        self.average_region = (
+            float(stft_times[start_index]),
+            float(stft_times[end_index]),
+        )
+
+    def move_region_boundary(self, boundary, time_value):
+        if len(self.stft_times) < 2:
+            return False
+
+        start_index, end_index = self.region_indices
+        last_index = len(self.stft_times) - 1
+        gap = self.minimum_region_gap
+        target_index = self.nearest_stft_index(time_value)
+
+        if boundary == "left":
+            start_index = target_index
+            if end_index - start_index < gap:
+                end_index = min(last_index, start_index + gap)
+                if end_index - start_index < gap:
+                    start_index = end_index - gap
+        else:
+            end_index = target_index
+            if end_index - start_index < gap:
+                start_index = max(0, end_index - gap)
+                if end_index - start_index < gap:
+                    end_index = start_index + gap
+
+        return self.set_region_indices(start_index, end_index)
+
+    def set_region_indices(self, start_index, end_index):
+        new_indices = (start_index, end_index)
+        if new_indices == self.region_indices:
+            return False
+
+        self.region_indices = new_indices
+        self.average_region = (
+            float(self.stft_times[start_index]),
+            float(self.stft_times[end_index]),
+        )
+        for left_line, right_line in self.region_lines.values():
+            left_line.set_xdata(
+                [self.average_region[0], self.average_region[0]]
+            )
+            right_line.set_xdata(
+                [self.average_region[1], self.average_region[1]]
+            )
+
+        self.schedule_update()
+        return True
+
+    def move_region_by(self, frame_offset):
+        if self.translation_region_indices is None:
+            return False
+
+        start_index, end_index = self.translation_region_indices
+        last_index = len(self.stft_times) - 1
+        frame_offset = max(
+            -start_index,
+            min(frame_offset, last_index - end_index),
+        )
+        return self.set_region_indices(
+            start_index + frame_offset,
+            end_index + frame_offset,
+        )
+
+    def boundary_near_mouse(self, event):
+        axis = event.inaxes
+        if axis not in self.region_lines or event.x is None:
+            return None
+
+        y_min, y_max = axis.get_ylim()
+        y_value = (
+            np.sqrt(y_min * y_max)
+            if axis.get_yscale() == "log"
+            else (y_min + y_max) / 2
+        )
+        boundaries = self.region_lines[axis]
+        distances = []
+        for boundary, line in zip(("left", "right"), boundaries):
+            x_value = line.get_xdata()[0]
+            x_pixel = axis.transData.transform((x_value, y_value))[0]
+            distances.append((abs(event.x - x_pixel), boundary))
+
+        distance, boundary = min(distances)
+        return boundary if distance <= 8 else None
+
+    def set_canvas_cursor(self, canvas, cursor):
+        if self.canvas_cursors[canvas] != cursor:
+            canvas.set_cursor(cursor)
+            self.canvas_cursors[canvas] = cursor
+
+    def on_mouse_press(self, event):
+        if event.button not in (1, 3) or event.xdata is None:
+            return
+
+        boundary = self.boundary_near_mouse(event)
+        if boundary is not None and len(self.stft_times) >= 2:
+            self.dragging_boundary = boundary
+            self.translating_region = event.button == 3
+            if self.translating_region:
+                self.translation_anchor_index = self.nearest_stft_index(
+                    event.xdata
+                )
+                self.translation_region_indices = self.region_indices
+            self.set_canvas_cursor(event.canvas, cursors.MOVE)
+
+    def on_mouse_release(self, event):
+        if self.dragging_boundary is None:
+            return
+
+        self.dragging_boundary = None
+        self.translating_region = False
+        self.translation_anchor_index = None
+        self.translation_region_indices = None
+        boundary = self.boundary_near_mouse(event)
+        for canvas in (self.canvas, self.cwt_canvas):
+            cursor = (
+                cursors.MOVE
+                if canvas is event.canvas and boundary is not None
+                else cursors.SELECT_REGION
+            )
+            self.set_canvas_cursor(canvas, cursor)
+
+    def on_figure_leave(self, event):
+        if self.dragging_boundary is None:
+            self.set_canvas_cursor(event.canvas, cursors.SELECT_REGION)
+
     def on_mouse_move(self, event):
         axis = event.inaxes
-
         if (
             axis not in self.crosshairs
             or event.xdata is None
             or event.ydata is None
         ):
             axis = None
+
+        region_changed = False
+        if (
+            self.dragging_boundary is not None
+            and event.inaxes in self.region_lines
+            and event.xdata is not None
+        ):
+            if self.translating_region:
+                target_index = self.nearest_stft_index(event.xdata)
+                region_changed = self.move_region_by(
+                    target_index - self.translation_anchor_index
+                )
+            else:
+                region_changed = self.move_region_boundary(
+                    self.dragging_boundary, event.xdata
+                )
+
+        boundary = (
+            self.dragging_boundary
+            if self.dragging_boundary is not None
+            else self.boundary_near_mouse(event)
+        )
+        cursor = (
+            cursors.MOVE
+            if boundary is not None
+            else cursors.SELECT_REGION
+        )
+        self.set_canvas_cursor(event.canvas, cursor)
 
         for current, (vertical, horizontal) in self.crosshairs.items():
             visible = current is axis
@@ -431,23 +667,31 @@ class Analyzer:
             for current in (previous_axis, axis)
             if current is not None
         }
+        if region_changed:
+            axes_to_redraw.update(self.region_lines)
 
-        for current in axes_to_redraw:
-            canvas = self.axis_canvases[current]
+        self.redraw_axes(axes_to_redraw)
+
+    def redraw_axes(self, axes):
+        for axis in axes:
+            canvas = self.axis_canvases[axis]
             if not canvas.supports_blit:
                 canvas.draw_idle()
                 continue
 
-            background = self.crosshair_backgrounds.get(current)
+            background = self.crosshair_backgrounds.get(axis)
             if background is None:
                 canvas.draw_idle()
                 continue
 
             canvas.restore_region(background)
-            if current is axis:
-                for artist in self.crosshairs[current]:
-                    current.draw_artist(artist)
-            canvas.blit(current.bbox)
+            if axis in self.region_lines:
+                for artist in self.region_lines[axis]:
+                    axis.draw_artist(artist)
+            if axis is self.active_axis:
+                for artist in self.crosshairs[axis]:
+                    axis.draw_artist(artist)
+            canvas.blit(axis.bbox)
 
     def cache_crosshair_backgrounds(self, event):
         canvas = event.canvas
@@ -459,6 +703,7 @@ class Analyzer:
                 self.crosshair_backgrounds[axis] = (
                     canvas.copy_from_bbox(axis.bbox)
                 )
+                self.redraw_axes((axis,))
 
     def add_crosshair(self, axis):
         xmid = sum(axis.get_xlim()) / 2
@@ -476,6 +721,23 @@ class Analyzer:
             animated=canvas.supports_blit,
         )
         self.crosshairs[axis] = (vertical, horizontal)
+
+    def add_region_lines(self, axis):
+        start_time, end_time = self.average_region
+        canvas = self.axis_canvases[axis]
+        lines = []
+        for time_value in (start_time, end_time):
+            lines.append(
+                axis.axvline(
+                    time_value,
+                    color="white",
+                    linestyle=":",
+                    linewidth=1.5,
+                    zorder=11,
+                    animated=canvas.supports_blit,
+                )
+            )
+        self.region_lines[axis] = tuple(lines)
 
     def update_graphs(self):
         self.pending = None
@@ -509,11 +771,35 @@ class Analyzer:
             len(audio),
             max(8, round(self.window_ms.get() * rate / 1000)),
         )
-        overlap = nperseg // 2
 
-        freq, power = welch(
+        spectrogram_overlap = round(
+            nperseg * self.overlap.get() / 100
+        )
+        spectrogram_overlap = min(spectrogram_overlap, nperseg - 1)
+
+        sf, st, sp = spectrogram(
             audio, fs=rate, window="hann",
-            nperseg=nperseg, noverlap=overlap,
+            nperseg=nperseg,
+            noverlap=spectrogram_overlap,
+            detrend="constant",
+            scaling="density",
+            mode="psd",
+        )
+
+        hop_samples = nperseg - spectrogram_overlap
+        self.configure_average_region(st, nperseg, hop_samples, duration)
+        start_time, end_time = self.average_region
+        start_sample = round(start_time * rate)
+        end_sample = round(end_time * rate)
+        averaging_audio = audio[start_sample:end_sample]
+
+        welch_overlap = nperseg // 2
+        freq, power = welch(
+            averaging_audio,
+            fs=rate,
+            window="hann",
+            nperseg=nperseg,
+            noverlap=welch_overlap,
             detrend="constant",
         )
 
@@ -529,20 +815,6 @@ class Analyzer:
                 :self.peak_count.get()
             ]
         ]
-
-        spectrogram_overlap = round(
-            nperseg * self.overlap.get() / 100
-        )
-        spectrogram_overlap = min(spectrogram_overlap, nperseg - 1)
-
-        sf, st, sp = spectrogram(
-            audio, fs=rate, window="hann",
-            nperseg=nperseg,
-            noverlap=spectrogram_overlap,
-            detrend="constant",
-            scaling="density",
-            mode="psd",
-        )
 
         # Logarithmic frequency sampling for the CWT.
         count = max(
@@ -569,7 +841,8 @@ class Analyzer:
             cwt_freq,
             cwt_power,
             rate,
-            duration,
+            start_time,
+            end_time,
             omega,
         )
 
@@ -580,6 +853,7 @@ class Analyzer:
             axis.clear()
 
         self.crosshairs = {}
+        self.region_lines = {}
         self.crosshair_backgrounds = {}
         self.active_axis = None
         scale = "log" if self.log_frequency.get() else "linear"
@@ -652,11 +926,14 @@ class Analyzer:
 
         for axis in (ax, sx, cx):
             self.add_crosshair(axis)
+        for axis in (sx, cx):
+            self.add_region_lines(axis)
 
         self.status.set(
             f"Original: {self.rate} Hz | "
             f"Analysis: {rate} Hz | "
             f"Window: {nperseg / rate * 1000:.0f} ms | "
+            f"Average: {start_time:.3f}-{end_time:.3f} s | "
             f"FFT bin spacing: {rate / nperseg:.3f} Hz | "
             f"CWT frequencies: {len(cwt_freq)} | "
             f"CWT omega: {omega:.1f}"
