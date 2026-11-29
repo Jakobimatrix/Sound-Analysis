@@ -1,12 +1,16 @@
+import csv
+from io import BytesIO
 import os
-from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from math import gcd
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
-from matplotlib import colormaps
+from PIL import Image, ImageDraw, ImageFont
+from matplotlib import colormaps, font_manager
 from matplotlib.backend_bases import cursors
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -15,8 +19,13 @@ from scipy.signal import fftconvolve, find_peaks, resample_poly
 from scipy.signal import spectrogram, welch
 
 
-def load_wav(path):
+def load_wav(path, include_metadata=False):
     rate, data = wavfile.read(path)
+    metadata = {
+        "sample_count": len(data),
+        "channel_count": 1 if data.ndim == 1 else data.shape[1],
+        "dtype": str(data.dtype),
+    }
 
     if data.dtype == np.uint8:
         data = (data.astype(np.float64) - 128) / 128
@@ -32,6 +41,8 @@ def load_wav(path):
     if data.ndim == 2:
         data = data.mean(axis=1)
 
+    if include_metadata:
+        return rate, data, metadata
     return rate, data
 
 
@@ -39,7 +50,7 @@ def power_db(power):
     return 10 * np.log10(np.maximum(power, 1e-30))
 
 
-def average_cwt_psd_db(
+def average_cwt_psd(
     cwt_time,
     cwt_freq,
     cwt_power,
@@ -63,7 +74,129 @@ def average_cwt_psd_db(
         if np.any(valid):
             average_power[i] = np.mean(cwt_power[i, valid])
 
-    return power_db(2 * average_power / rate)
+    return 2 * average_power / rate
+
+
+def average_cwt_psd_db(
+    cwt_time,
+    cwt_freq,
+    cwt_power,
+    rate,
+    start_time,
+    end_time,
+    omega,
+):
+    return power_db(
+        average_cwt_psd(
+            cwt_time,
+            cwt_freq,
+            cwt_power,
+            rate,
+            start_time,
+            end_time,
+            omega,
+        )
+    )
+
+
+def write_series_csv(path, coordinate_name, value_name, coordinates, values):
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow((coordinate_name, value_name))
+        writer.writerows(
+            (
+                coordinate,
+                value if np.isfinite(value) else "",
+            )
+            for coordinate, value in zip(coordinates, values)
+        )
+
+
+def write_audio_csv(path, values, rate):
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(("time_s", "audio_amplitude"))
+        writer.writerows(
+            (
+                index / rate,
+                value if np.isfinite(value) else "",
+            )
+            for index, value in enumerate(values)
+        )
+
+
+def write_time_frequency_csv(
+    path, frequencies, times, values, transform=None
+):
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow((
+            "frequency_hz",
+            *(f"time_s={time_value:.9g}" for time_value in times),
+        ))
+        for frequency, row in zip(frequencies, values):
+            output_row = transform(row) if transform is not None else row
+            writer.writerow((
+                frequency,
+                *(
+                    value if np.isfinite(value) else ""
+                    for value in output_row
+                ),
+            ))
+
+
+def write_results_image(path, figures, title, details):
+    graph_images = []
+    for figure in figures:
+        buffer = BytesIO()
+        figure.savefig(buffer, format="png", dpi=figure.dpi)
+        buffer.seek(0)
+        with Image.open(buffer) as image:
+            graph_images.append(image.convert("RGB"))
+
+    width = max(image.width for image in graph_images)
+    padding = 16
+    font_path = font_manager.findfont("DejaVu Sans")
+    title_font = ImageFont.truetype(font_path, 20)
+    detail_font = ImageFont.truetype(font_path, 15)
+    text_image = Image.new("RGB", (width, 1), "white")
+    draw = ImageDraw.Draw(text_image)
+    max_text_width = width - 2 * padding
+    wrapped_details = []
+    for detail in details:
+        words = detail.split()
+        line = ""
+        for word in words:
+            candidate = f"{line} {word}".strip()
+            if line and draw.textlength(candidate, font=detail_font) > max_text_width:
+                wrapped_details.append(line)
+                line = word
+            else:
+                line = candidate
+        if line:
+            wrapped_details.append(line)
+
+    title_height = 30
+    detail_height = 22
+    panel_height = (
+        2 * padding + title_height + detail_height * len(wrapped_details)
+    )
+    output = Image.new(
+        "RGB",
+        (width, panel_height + sum(image.height for image in graph_images)),
+        "white",
+    )
+    draw = ImageDraw.Draw(output)
+    draw.text((padding, padding), title, fill="#202020", font=title_font)
+    y = padding + title_height
+    for detail in wrapped_details:
+        draw.text((padding, y), detail, fill="#404040", font=detail_font)
+        y += detail_height
+
+    for image in graph_images:
+        output.paste(image, (0, panel_height))
+        panel_height += image.height
+    output.save(path)
 
 
 def frequency_edges(frequencies):
@@ -149,10 +282,13 @@ class Analyzer:
 
         self.rate = None
         self.audio = None
+        self.file_path = None
+        self.file_metadata = None
         self.filtered = None
         self.filtered_rate = None
         self.pending = None
         self.cwt_cache = None
+        self.current_results = None
 
         config_root = Path(
             os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
@@ -200,6 +336,14 @@ class Analyzer:
         ttk.Button(
             controls, text="Open WAV", command=self.open_file
         ).pack(side="left", padx=6)
+
+        self.export_button = ttk.Button(
+            controls,
+            text="Export results",
+            command=self.export_results,
+            state="disabled",
+        )
+        self.export_button.pack(side="left", padx=6)
 
         self.max_scale = self.add_slider(
             controls, "Max frequency (Hz)", self.max_freq_slider,
@@ -361,7 +505,7 @@ class Analyzer:
             return
 
         try:
-            rate, audio = load_wav(path)
+            rate, audio, metadata = load_wav(path, include_metadata=True)
         except (OSError, ValueError) as error:
             messagebox.showerror("Could not open WAV", str(error))
             return
@@ -372,9 +516,13 @@ class Analyzer:
 
         self.rate = rate
         self.audio = audio
+        self.file_path = Path(path)
+        self.file_metadata = metadata
+        self.export_button.configure(state="normal")
         self.filtered = None
         self.filtered_rate = None
         self.cwt_cache = None
+        self.current_results = None
         self.average_region = None
         self.spectrogram_plot_key = None
         self.cwt_plot_key = None
@@ -448,6 +596,292 @@ class Analyzer:
             self.root.after_cancel(self.pending)
 
         self.pending = self.root.after(250, self.update_graphs)
+
+    def write_result_csvs(self, output_folder):
+        results = self.current_results
+        write_audio_csv(
+            output_folder / "result_analysis_audio.csv",
+            results["analysis_audio"],
+            results["analysis_rate"],
+        )
+        write_series_csv(
+            output_folder / "result_welch_psd_linear.csv",
+            "frequency_hz",
+            "psd_power_per_hz",
+            results["welch_frequency"],
+            results["welch_power"],
+        )
+        write_series_csv(
+            output_folder / "result_welch_psd_db_hz.csv",
+            "frequency_hz",
+            "psd_db_hz",
+            results["welch_frequency"],
+            power_db(results["welch_power"]),
+        )
+        write_series_csv(
+            output_folder / "result_cwt_average_psd_linear.csv",
+            "frequency_hz",
+            "psd_power_per_hz",
+            results["cwt_frequency"],
+            results["cwt_average_psd"],
+        )
+        write_series_csv(
+            output_folder / "result_cwt_average_psd_db_hz.csv",
+            "frequency_hz",
+            "psd_db_hz",
+            results["cwt_frequency"],
+            power_db(results["cwt_average_psd"]),
+        )
+        write_time_frequency_csv(
+            output_folder / "result_stft_psd_linear.csv",
+            results["stft_frequency"],
+            results["stft_time"],
+            results["stft_power"],
+        )
+        write_time_frequency_csv(
+            output_folder / "result_stft_psd_db_hz.csv",
+            results["stft_frequency"],
+            results["stft_time"],
+            results["stft_power"],
+            transform=power_db,
+        )
+        write_time_frequency_csv(
+            output_folder / "result_cwt_power_linear.csv",
+            results["cwt_frequency"],
+            results["cwt_time"],
+            results["cwt_power"],
+        )
+        write_time_frequency_csv(
+            output_folder / "result_cwt_power_db.csv",
+            results["cwt_frequency"],
+            results["cwt_time"],
+            results["cwt_power"],
+            transform=power_db,
+        )
+        with (output_folder / "result_detected_peaks.csv").open(
+            "w", newline="", encoding="utf-8"
+        ) as file:
+            writer = csv.writer(file)
+            writer.writerow((
+                "rank",
+                "frequency_hz",
+                "level_db_hz",
+                "prominence_db",
+                "selected_for_display",
+            ))
+            for rank, (frequency, level, prominence, selected) in enumerate(
+                zip(
+                    results["peak_frequency"],
+                    results["peak_level_db"],
+                    results["peak_prominence_db"],
+                    results["peak_selected"],
+                ),
+                start=1,
+            ):
+                writer.writerow((
+                    rank,
+                    frequency,
+                    level,
+                    prominence,
+                    selected,
+                ))
+
+    def write_parameters_csv(self, path, created_at):
+        results = self.current_results
+        source_duration = len(self.audio) / self.rate
+        parameters = (
+            ("export_created_at", created_at, "local time"),
+            ("input_file_name", self.file_path.name, ""),
+            ("input_file_path", str(self.file_path.resolve()), ""),
+            ("source_sample_rate_hz", self.rate, "Hz"),
+            (
+                "source_sample_count",
+                self.file_metadata["sample_count"],
+                "frames",
+            ),
+            (
+                "source_channel_count",
+                self.file_metadata["channel_count"],
+                "channels",
+            ),
+            ("source_duration_s", source_duration, "s"),
+            ("source_audio_dtype", self.file_metadata["dtype"], ""),
+            (
+                "audio_conversion",
+                "integer PCM normalized; channels averaged to mono; "
+                "float samples cast to float64",
+                "",
+            ),
+            ("loaded_mono_sample_count", len(self.audio), "samples"),
+            ("analysis_sample_rate_hz", results["analysis_rate"], "Hz"),
+            (
+                "analysis_sample_count",
+                len(results["analysis_audio"]),
+                "samples",
+            ),
+            ("analysis_duration_s", results["duration"], "s"),
+            ("maximum_frequency_hz", self.max_freq.get(), "Hz"),
+            (
+                "maximum_frequency_slider_limit_hz",
+                self.max_freq_limit,
+                "Hz",
+            ),
+            ("minimum_frequency_hz", results["min_freq"], "Hz"),
+            ("window_slider_ms", self.window_ms.get(), "ms"),
+            ("window_slider_min_ms", self.window_min, "ms"),
+            ("window_slider_max_ms", self.window_limit, "ms"),
+            ("window_samples", results["nperseg"], "samples"),
+            ("overlap_percent", self.overlap.get(), "%"),
+            (
+                "stft_overlap_samples",
+                results["spectrogram_overlap"],
+                "samples",
+            ),
+            ("stft_hop_samples", results["hop_samples"], "samples"),
+            (
+                "stft_frequency_bin_spacing_hz",
+                results["analysis_rate"] / results["nperseg"],
+                "Hz",
+            ),
+            ("welch_overlap_samples", results["welch_overlap"], "samples"),
+            ("prominence_threshold_db", self.prominence.get(), "dB"),
+            ("requested_top_peak_count", self.peak_count.get(), "peaks"),
+            (
+                "frequency_scale",
+                "log" if self.log_frequency.get() else "linear",
+                "",
+            ),
+            ("average_region_start_s", results["average_start"], "s"),
+            ("average_region_end_s", results["average_end"], "s"),
+            ("cwt_omega", results["omega"], ""),
+            ("cwt_voices_per_octave", results["voices"], "voices/octave"),
+            ("cwt_min_frequency_slider_hz", self.cwt_min_freq.get(), "Hz"),
+            ("cwt_min_frequency_used_hz", results["cwt_min"], "Hz"),
+            (
+                "cwt_frequency_count",
+                len(results["cwt_frequency"]),
+                "frequencies",
+            ),
+            (
+                "cwt_time_column_count",
+                len(results["cwt_time"]),
+                "columns",
+            ),
+            ("cwt_max_time_columns", 1500, "columns"),
+            (
+                "stft_frequency_bin_count",
+                len(results["stft_frequency"]),
+                "bins",
+            ),
+            (
+                "stft_time_frame_count",
+                len(results["stft_time"]),
+                "frames",
+            ),
+            ("stft_window", "hann", ""),
+            ("stft_scaling", "density", ""),
+            ("stft_detrend", "constant", ""),
+            ("welch_window", "hann", ""),
+            ("welch_detrend", "constant", ""),
+            ("cwt_wavelet", "complex Morlet", ""),
+            ("cwt_frequency_spacing", "logarithmic", ""),
+            ("cwt_normalization", "unit discrete L2 energy", ""),
+            ("cwt_gaussian_support_sigma", 4, "sigma"),
+            ("resampling_method", "scipy.signal.resample_poly", ""),
+            (
+                "results_csv_layout",
+                "one file per dataset; curves use coordinate/value columns; "
+                "matrix rows are frequencies and columns are times",
+                "",
+            ),
+            (
+                "results_png_contents",
+                "rendered graphs and settings; desktop screenshot unavailable",
+                "",
+            ),
+            ("missing_numeric_values", "empty cells represent NaN", ""),
+        )
+        with path.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            writer.writerow(("parameter", "value", "unit"))
+            writer.writerows(parameters)
+
+    def export_results(self):
+        if self.file_path is None or self.current_results is None:
+            messagebox.showerror(
+                "No results to export",
+                "Open a WAV file and wait for its analysis to finish.",
+                parent=self.root,
+            )
+            return
+
+        if self.pending is not None:
+            self.root.after_cancel(self.pending)
+            self.pending = None
+            self.update_graphs()
+
+        results = self.current_results
+        now = datetime.now()
+        created_at = now.isoformat(timespec="seconds")
+        folder_name = (
+            f"{self.file_path.stem}_{now.strftime('%Y_%m_%d_%H_%M')}"
+        )
+        export_folder = self.file_path.parent / folder_name
+        suffix = 2
+        while export_folder.exists():
+            export_folder = self.file_path.parent / (
+                f"{folder_name}_{suffix:02d}"
+            )
+            suffix += 1
+
+        try:
+            export_folder.mkdir()
+            self.root.update_idletasks()
+            self.write_result_csvs(export_folder)
+            self.write_parameters_csv(
+                export_folder / "parameters.csv", created_at
+            )
+            write_results_image(
+                export_folder / "results.png",
+                (
+                    self.figure,
+                    self.spectrogram_figure,
+                    self.cwt_figure,
+                ),
+                f"Sound Analysis - {self.file_path.stem}",
+                (
+                    f"Input: {self.file_path.name}",
+                    f"Sample rate: {results['analysis_rate']} Hz; "
+                    f"duration: {results['duration']:.3f} s",
+                    f"Window: {self.window_ms.get():.0f} ms; "
+                    f"overlap: {self.overlap.get()}%; "
+                    f"frequency scale: "
+                    f"{'logarithmic' if self.log_frequency.get() else 'linear'}",
+                    f"Maximum frequency: {self.max_freq.get():.3f} Hz; "
+                    f"peak prominence: {self.prominence.get():.1f} dB; "
+                    f"top peaks: {self.peak_count.get()}",
+                    f"CWT omega: {self.cwt_omega.get():.1f}; "
+                    f"voices per octave: {self.cwt_voices.get()}; "
+                    f"minimum frequency: {self.cwt_min_freq.get():.3f} Hz",
+                    f"Average region: {results['average_start']:.3f} s to "
+                    f"{results['average_end']:.3f} s",
+                    f"Cursor: {self.cursor.get()}",
+                    "Rendered graphs and settings; not a desktop screenshot.",
+                ),
+            )
+        except (OSError, tk.TclError) as error:
+            messagebox.showerror(
+                "Export failed",
+                f"Could not complete the export in:\n{export_folder}\n"
+                f"Partial files may remain there.\n\n{error}",
+                parent=self.root,
+            )
+            return
+
+        self.status.set(
+            f"Exported results to {export_folder} "
+            "(results.png contains rendered graphs and settings)"
+        )
 
     def close(self):
         if self.pending is not None:
@@ -859,11 +1293,11 @@ class Analyzer:
         peaks, properties = find_peaks(
             levels, prominence=self.prominence.get()
         )
-        top_peaks = peaks[
-            np.argsort(properties["prominences"])[::-1][
-                :self.peak_count.get()
-            ]
-        ]
+        all_peak_order = np.argsort(properties["prominences"])[::-1]
+        peak_order = all_peak_order[:self.peak_count.get()]
+        top_peaks = peaks[peak_order]
+        all_peaks = peaks[all_peak_order]
+        all_peak_prominences = properties["prominences"][all_peak_order]
 
         # Logarithmic frequency sampling for the CWT.
         count = max(
@@ -885,7 +1319,7 @@ class Analyzer:
         else:
             _, cwt_time, cwt_power = self.cwt_cache
 
-        cwt_average_db = average_cwt_psd_db(
+        cwt_average_psd = average_cwt_psd(
             cwt_time,
             cwt_freq,
             cwt_power,
@@ -894,6 +1328,7 @@ class Analyzer:
             end_time,
             omega,
         )
+        cwt_average_db = power_db(cwt_average_psd)
 
         ax, sx = self.axes
         cx = self.cwt_axis
@@ -1024,6 +1459,36 @@ class Analyzer:
             f"CWT frequencies: {len(cwt_freq)} | "
             f"CWT omega: {omega:.1f}"
         )
+
+        self.current_results = {
+            "analysis_rate": rate,
+            "analysis_audio": audio,
+            "duration": duration,
+            "nperseg": nperseg,
+            "spectrogram_overlap": spectrogram_overlap,
+            "hop_samples": hop_samples,
+            "welch_overlap": welch_overlap,
+            "min_freq": min_freq,
+            "max_freq": max_freq,
+            "cwt_min": cwt_min,
+            "omega": omega,
+            "voices": voices,
+            "average_start": start_time,
+            "average_end": end_time,
+            "stft_frequency": sf,
+            "stft_time": st,
+            "stft_power": sp,
+            "welch_frequency": freq,
+            "welch_power": power,
+            "cwt_frequency": cwt_freq,
+            "cwt_time": cwt_time,
+            "cwt_power": cwt_power,
+            "cwt_average_psd": cwt_average_psd,
+            "peak_frequency": f[all_peaks],
+            "peak_level_db": levels[all_peaks],
+            "peak_prominence_db": all_peak_prominences,
+            "peak_selected": np.arange(len(all_peaks)) < len(top_peaks),
+        }
 
         self.canvas.draw_idle()
         if rebuild_spectrogram:
