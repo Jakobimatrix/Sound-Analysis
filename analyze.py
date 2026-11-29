@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from math import gcd
@@ -99,8 +100,11 @@ def morlet_cwt(audio, rate, frequencies, omega0, max_columns=1500):
         (len(frequencies), len(sample_indices)),
         dtype=np.float64,
     )
+    if len(frequencies) == 0:
+        return times, power
 
-    for i, frequency in enumerate(frequencies):
+    def calculate_frequency(item):
+        i, frequency = item
         # Gaussian standard deviation in samples.
         sigma = omega0 * rate / (2 * np.pi * frequency)
 
@@ -124,7 +128,14 @@ def morlet_cwt(audio, rate, frequencies, omega0, max_columns=1500):
         kernel = np.conj(wavelet[::-1])
         coefficients = fftconvolve(audio, kernel, mode="same")
 
-        power[i] = np.abs(coefficients[sample_indices]) ** 2
+        return i, np.abs(coefficients[sample_indices]) ** 2
+
+    workers = min(4, len(frequencies), os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for i, row_power in executor.map(
+            calculate_frequency, enumerate(frequencies)
+        ):
+            power[i] = row_power
 
     return times, power
 
@@ -225,11 +236,23 @@ class Analyzer:
         ttk.Label(root, textvariable=self.status).pack(fill="x")
         ttk.Label(root, textvariable=self.cursor).pack(fill="x")
 
-        # First two graphs.
-        self.figure = Figure(figsize=(10, 5), constrained_layout=True)
-        self.axes = list(self.figure.subplots(2, 1))
+        # Keep each graph on its own canvas so unchanged plots need not redraw.
+        self.figure = Figure(figsize=(10, 2.5), constrained_layout=True)
+        spectrum_axis = self.figure.subplots()
         self.canvas = FigureCanvasTkAgg(self.figure, master=root)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        self.spectrogram_figure = Figure(
+            figsize=(10, 2.5), constrained_layout=True
+        )
+        spectrogram_axis = self.spectrogram_figure.subplots()
+        self.spectrogram_canvas = FigureCanvasTkAgg(
+            self.spectrogram_figure, master=root
+        )
+        self.spectrogram_canvas.get_tk_widget().pack(
+            fill="both", expand=True
+        )
+        self.axes = [spectrum_axis, spectrogram_axis]
 
         # Controls between the spectrogram and CWT.
         cwt_controls = ttk.LabelFrame(
@@ -256,6 +279,8 @@ class Analyzer:
         self.cwt_canvas = FigureCanvasTkAgg(self.cwt_figure, master=root)
         self.cwt_canvas.get_tk_widget().pack(fill="both", expand=True)
 
+        self.spectrogram_plot_key = None
+        self.cwt_plot_key = None
         self.crosshairs = {}
         self.region_lines = {}
         self.crosshair_backgrounds = {}
@@ -269,15 +294,21 @@ class Analyzer:
         self.stft_times = np.empty(0)
         self.minimum_region_gap = 1
         self.axis_canvases = {
-            axis: self.canvas for axis in self.axes
+            self.axes[0]: self.canvas,
+            self.axes[1]: self.spectrogram_canvas,
         }
         self.axis_canvases[self.cwt_axis] = self.cwt_canvas
         self.canvas_cursors = {
             self.canvas: cursors.SELECT_REGION,
+            self.spectrogram_canvas: cursors.SELECT_REGION,
             self.cwt_canvas: cursors.SELECT_REGION,
         }
 
-        for canvas in (self.canvas, self.cwt_canvas):
+        for canvas in (
+            self.canvas,
+            self.spectrogram_canvas,
+            self.cwt_canvas,
+        ):
             canvas.set_cursor(cursors.SELECT_REGION)
             canvas.mpl_connect("motion_notify_event", self.on_mouse_move)
             canvas.mpl_connect("button_press_event", self.on_mouse_press)
@@ -345,6 +376,14 @@ class Analyzer:
         self.filtered_rate = None
         self.cwt_cache = None
         self.average_region = None
+        self.spectrogram_plot_key = None
+        self.cwt_plot_key = None
+        for figure in (
+            self.figure,
+            self.spectrogram_figure,
+            self.cwt_figure,
+        ):
+            figure.set_layout_engine("constrained")
 
         self.last_directory = Path(path).parent
 
@@ -508,16 +547,20 @@ class Analyzer:
             float(self.stft_times[start_index]),
             float(self.stft_times[end_index]),
         )
-        for left_line, right_line in self.region_lines.values():
-            left_line.set_xdata(
-                [self.average_region[0], self.average_region[0]]
-            )
-            right_line.set_xdata(
-                [self.average_region[1], self.average_region[1]]
-            )
+        for axis in self.region_lines:
+            self.update_region_line_positions(axis)
 
         self.schedule_update()
         return True
+
+    def update_region_line_positions(self, axis):
+        if axis not in self.region_lines:
+            return
+
+        for line, time_value in zip(
+            self.region_lines[axis], self.average_region
+        ):
+            line.set_xdata([time_value, time_value])
 
     def move_region_by(self, frame_offset):
         if self.translation_region_indices is None:
@@ -698,6 +741,12 @@ class Analyzer:
         if not canvas.supports_blit:
             return
 
+        if (
+            canvas.figure.get_layout_engine() is not None
+            and any(axis in self.crosshairs for axis in canvas.figure.axes)
+        ):
+            canvas.figure.set_layout_engine(None)
+
         for axis in canvas.figure.axes:
             if axis in self.crosshairs:
                 self.crosshair_backgrounds[axis] = (
@@ -849,19 +898,47 @@ class Analyzer:
         ax, sx = self.axes
         cx = self.cwt_axis
 
-        for axis in (ax, sx, cx):
-            axis.clear()
-
-        self.crosshairs = {}
-        self.region_lines = {}
-        self.crosshair_backgrounds = {}
-        self.active_axis = None
         scale = "log" if self.log_frequency.get() else "linear"
         lower = min_freq if scale == "log" else 0
+        spectrogram_plot_key = (
+            rate,
+            nperseg,
+            spectrogram_overlap,
+            min_freq,
+            max_freq,
+            scale,
+            duration,
+        )
+        cwt_plot_key = (cache_key, lower, duration, scale)
+        rebuild_spectrogram = (
+            self.spectrogram_plot_key != spectrogram_plot_key
+        )
+        rebuild_cwt = self.cwt_plot_key != cwt_plot_key
+        rebuilt_axes = {ax}
+        if rebuild_spectrogram:
+            rebuilt_axes.add(sx)
+        if rebuild_cwt:
+            rebuilt_axes.add(cx)
+
+        self.crosshairs = {
+            axis: artists
+            for axis, artists in self.crosshairs.items()
+            if axis not in rebuilt_axes
+        }
+        self.region_lines = {
+            axis: artists
+            for axis, artists in self.region_lines.items()
+            if axis not in rebuilt_axes
+        }
+        self.crosshair_backgrounds = {
+            axis: background
+            for axis, background in self.crosshair_backgrounds.items()
+            if axis not in rebuilt_axes
+        }
+        for axis in rebuilt_axes:
+            axis.clear()
 
         ax.set_xscale(scale)
-        sx.set_yscale(scale)
-        cx.set_yscale(scale)
 
         # Average spectrum.
         ax.plot(f, levels, label="Welch PSD")
@@ -892,42 +969,51 @@ class Analyzer:
 
         ax.legend(fontsize=8, loc="upper right")
 
-        # Spectrogram.
-        smask = (sf >= min_freq) & (sf <= max_freq)
+        if rebuild_spectrogram:
+            sx.set_yscale(scale)
 
-        if np.any(smask):
-            sx.pcolormesh(
-                st, sf[smask], power_db(sp[smask]),
+            smask = (sf >= min_freq) & (sf <= max_freq)
+            if np.any(smask):
+                sx.pcolormesh(
+                    st, sf[smask], power_db(sp[smask]),
+                    shading="nearest",
+                )
+
+            sx.set(
+                title="Spectrogram",
+                xlabel=f"Time (s; {self.overlap.get()}% overlap)",
+                ylabel="Frequency (Hz)",
+                xlim=(0, duration),
+                ylim=(lower, max_freq),
+            )
+            self.add_crosshair(sx)
+            self.add_region_lines(sx)
+            self.spectrogram_plot_key = spectrogram_plot_key
+        else:
+            self.update_region_line_positions(sx)
+
+        if rebuild_cwt:
+            cx.set_yscale(scale)
+            cx.pcolormesh(
+                cwt_time,
+                cwt_freq,
+                power_db(cwt_power),
                 shading="nearest",
             )
+            cx.set(
+                title="Morlet CWT",
+                xlabel="Time (s)",
+                ylabel="Frequency (Hz)",
+                xlim=(0, duration),
+                ylim=(lower, max_freq),
+            )
+            self.add_crosshair(cx)
+            self.add_region_lines(cx)
+            self.cwt_plot_key = cwt_plot_key
+        else:
+            self.update_region_line_positions(cx)
 
-        sx.set(
-            title="Spectrogram",
-            xlabel=f"Time (s; {self.overlap.get()}% overlap)",
-            ylabel="Frequency (Hz)",
-            xlim=(0, duration),
-            ylim=(lower, max_freq),
-        )
-
-        # Morlet CWT.
-        cx.pcolormesh(
-            cwt_time,
-            cwt_freq,
-            power_db(cwt_power),
-            shading="nearest",
-        )
-        cx.set(
-            title="Morlet CWT",
-            xlabel="Time (s)",
-            ylabel="Frequency (Hz)",
-            xlim=(0, duration),
-            ylim=(lower, max_freq),
-        )
-
-        for axis in (ax, sx, cx):
-            self.add_crosshair(axis)
-        for axis in (sx, cx):
-            self.add_region_lines(axis)
+        self.add_crosshair(ax)
 
         self.status.set(
             f"Original: {self.rate} Hz | "
@@ -940,7 +1026,14 @@ class Analyzer:
         )
 
         self.canvas.draw_idle()
-        self.cwt_canvas.draw_idle()
+        if rebuild_spectrogram:
+            self.spectrogram_canvas.draw_idle()
+        else:
+            self.redraw_axes((sx,))
+        if rebuild_cwt:
+            self.cwt_canvas.draw_idle()
+        else:
+            self.redraw_axes((cx,))
 
 
 if __name__ == "__main__":
