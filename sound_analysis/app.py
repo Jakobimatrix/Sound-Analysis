@@ -129,7 +129,7 @@ class Analyzer:
         @throws tk.TclError If slider creation fails.
         """
         for label, variable, low, high, step in (
-            ("Overlap (%)", self.overlap, 0, 75, None),
+            ("Overlap (%)", self.overlap, 0, 99, None),
             ("Prominence (dB)", self.prominence, 1, 30, None),
             ("Top peaks", self.peak_count, 1, 25, 1),
         ):

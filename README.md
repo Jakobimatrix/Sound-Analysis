@@ -26,7 +26,7 @@ Open a WAV file to start the analysis. The status line shows the source and anal
 
 - **Max frequency (Hz):** Sets the upper frequency shown, up to the recording's Nyquist frequency.
 - **Window (ms):** Sets the analysis-window length in 250 ms increments, up to half the recording duration. Longer windows improve frequency detail but reduce time detail.
-- **Overlap (%):** Sets how much successive STFT windows overlap (0–75%).
+- **Overlap (%):** Sets how much successive STFT windows overlap (0–99%).
 - **Prominence (dB)** and **Top peaks:** Set the minimum peak prominence and the number of peaks displayed.
 - **Log:** Switches the frequency axes between linear and logarithmic scales.
 - **Wavelet width (omega):** Adjusts the CWT time/frequency trade-off.
